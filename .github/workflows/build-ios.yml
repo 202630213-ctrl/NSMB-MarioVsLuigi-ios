@@ -2,11 +2,22 @@ name: Build iOS IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "맥 서버 선택 (오류 나면 다른 서버로 변경)"
+        required: true
+        default: "macos-14"
+        type: choice
+        options:
+          - macos-14
+          - macos-15
+          - macos-latest
+          - macos-15-intel
 
 jobs:
   build-ios:
     name: Build Unsigned iOS IPA
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-14' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
