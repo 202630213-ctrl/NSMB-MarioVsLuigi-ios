@@ -13,6 +13,17 @@ jobs:
         with:
           lfs: true
 
+      - name: Check Photon Server Settings
+        run: |
+          echo "=== GIT COMMIT ==="
+          git log -n 3 --oneline || true
+          echo "=== BUNDLE VERSION ==="
+          grep -n "bundleVersion:" ProjectSettings/ProjectSettings.asset || true
+          echo "=== PHOTON SERVER SETTINGS ==="
+          find Assets -iname "*PhotonServerSettings*.asset" -print -exec grep -E "(AppId|AppVersion|FixedRegion|UseNameServer|Protocol|Server:)" {} + || true
+          echo "=== NETWORK VERSION LINES ==="
+          grep -rnE "(AppVersion|GameVersion|AppIdQuantum|AppIdRealtime)" Assets/Scripts/ 2>/dev/null | head -n 40 || true
+
       - name: Cache Unity Library
         uses: actions/cache@v4
         with:
@@ -20,7 +31,7 @@ jobs:
           key: Library-iOS-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
           restore-keys: Library-iOS-
 
-      - name: Inject Touch Emulator and Log Candidates
+      - name: Inject Touch Emulator and iOS Display Protection
         run: |
           set -e
           find Assets/Plugins -iname "*discord*" -exec rm -rf {} + 2>/dev/null || true
@@ -35,16 +46,15 @@ jobs:
           using UnityEngine.SceneManagement;
           using UnityEngine.InputSystem;
           using UnityEngine.InputSystem.LowLevel;
-          using UnityEngine.Rendering;
 
           public static class TouchLayoutConfig
           {
-              public static readonly Vector2 StickPos = new Vector2(360f, 280f);
+              public static readonly Vector2 StickPos = new Vector2(210f, 210f);
               public static readonly float StickRadius = 68f;
-              public static readonly Vector2 EscPos = new Vector2(-110f, -110f);
-              public static readonly Vector2 TPos = new Vector2(-170f, 360f);
-              public static readonly Vector2 APos = new Vector2(-335f, 210f);
-              public static readonly Vector2 BPos = new Vector2(-150f, 120f);
+              public static readonly Vector2 EscPos = new Vector2(-40f, -40f);
+              public static readonly Vector2 TPos = new Vector2(-70f, 320f);
+              public static readonly Vector2 APos = new Vector2(-280f, 180f);
+              public static readonly Vector2 BPos = new Vector2(-70f, 95f);
           }
 
           public static class TouchKeyEmulatorState
@@ -259,6 +269,49 @@ jobs:
               }
           }
 
+          public class SafeAreaApplier : MonoBehaviour
+          {
+              private RectTransform _rt;
+              private Rect _lastSafeArea = Rect.zero;
+              private int _lastW = -1;
+              private int _lastH = -1;
+
+              private void Awake()
+              {
+                  _rt = GetComponent<RectTransform>();
+                  Apply();
+              }
+
+              private void Update()
+              {
+                  if (_lastSafeArea != Screen.safeArea || _lastW != Screen.width || _lastH != Screen.height)
+                  {
+                      Apply();
+                  }
+              }
+
+              private void Apply()
+              {
+                  if (_rt == null || Screen.width <= 0 || Screen.height <= 0) return;
+                  Rect safe = Screen.safeArea;
+                  _lastSafeArea = safe;
+                  _lastW = Screen.width;
+                  _lastH = Screen.height;
+
+                  Vector2 anchorMin = safe.position;
+                  Vector2 anchorMax = safe.position + safe.size;
+                  anchorMin.x /= Screen.width;
+                  anchorMin.y /= Screen.height;
+                  anchorMax.x /= Screen.width;
+                  anchorMax.y /= Screen.height;
+
+                  _rt.anchorMin = anchorMin;
+                  _rt.anchorMax = anchorMax;
+                  _rt.offsetMin = Vector2.zero;
+                  _rt.offsetMax = Vector2.zero;
+              }
+          }
+
           public class PixelStickControl : MonoBehaviour, IDragHandler, IPointerDownHandler, IPointerUpHandler
           {
               public RectTransform area;
@@ -271,7 +324,7 @@ jobs:
               {
                   if (_activePointerId != int.MinValue) return;
                   _activePointerId = eventData.pointerId;
-                  if (knobImage != null) knobImage.color = new Color(0.25f, 0.25f, 0.25f, 1f);
+                  if (knobImage != null) knobImage.color = new Color(0.25f, 0.25f, 0.25f, 0.9f);
                   OnDrag(eventData);
               }
 
@@ -309,7 +362,7 @@ jobs:
                   }
                   if (knobImage != null)
                   {
-                      knobImage.color = Color.black;
+                      knobImage.color = new Color(0f, 0f, 0f, 0.8f);
                   }
                   TouchKeyEmulatorState.StickAxis = Vector2.zero;
                   TouchKeyEmulatorState.EnsureFrameTick();
@@ -326,7 +379,7 @@ jobs:
               {
                   if (_activePointerId != int.MinValue) return;
                   _activePointerId = eventData.pointerId;
-                  if (feedbackImage != null) feedbackImage.color = new Color(0.7f, 0.7f, 0.7f, 1f);
+                  if (feedbackImage != null) feedbackImage.color = new Color(0.7f, 0.7f, 0.7f, 0.85f);
                   TouchKeyEmulatorState.SetKey(mappedKey, true);
               }
 
@@ -347,213 +400,8 @@ jobs:
               {
                   if (_activePointerId == int.MinValue) return;
                   _activePointerId = int.MinValue;
-                  if (feedbackImage != null) feedbackImage.color = Color.white;
+                  if (feedbackImage != null) feedbackImage.color = new Color(1f, 1f, 1f, 0.7f);
                   TouchKeyEmulatorState.SetKey(mappedKey, false);
-              }
-          }
-
-          [DefaultExecutionOrder(10000)]
-          public class Aspect16By9PillarboxController : MonoBehaviour
-          {
-              public RectTransform leftBar;
-              public RectTransform rightBar;
-
-              private Camera[] _camBuffer = new Camera[16];
-              private int _lastCanvasScanFrame = -999;
-
-              private void OnEnable()
-              {
-                  RenderPipelineManager.beginContextRendering += OnBeginContextRendering;
-                  RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
-                  Camera.onPreCull += OnCameraPreCull;
-                  SceneManager.sceneLoaded += OnSceneLoaded;
-              }
-
-              private void OnDisable()
-              {
-                  RenderPipelineManager.beginContextRendering -= OnBeginContextRendering;
-                  RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
-                  Camera.onPreCull -= OnCameraPreCull;
-                  SceneManager.sceneLoaded -= OnSceneLoaded;
-              }
-
-              private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
-              {
-                  _lastCanvasScanFrame = -999;
-                  ApplyAspect(true);
-              }
-
-              private void LateUpdate()
-              {
-                  bool scanCanvases = (Time.frameCount - _lastCanvasScanFrame) >= 15;
-                  if (scanCanvases) _lastCanvasScanFrame = Time.frameCount;
-                  ApplyAspect(scanCanvases);
-              }
-
-              private bool TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth)
-              {
-                  barWidthRatio = 0f;
-                  scaleWidth = 1f;
-                  if (Screen.height <= 0) return false;
-
-                  float targetAspect = 16f / 9f;
-                  float currentAspect = (float)Screen.width / Screen.height;
-                  if (currentAspect <= targetAspect + 0.01f) return false;
-
-                  scaleWidth = targetAspect / currentAspect;
-                  barWidthRatio = (1f - scaleWidth) * 0.5f;
-                  return true;
-              }
-
-              private void OnBeginContextRendering(ScriptableRenderContext context, List<Camera> cameras)
-              {
-                  if (!TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth)) return;
-                  if (cameras == null) return;
-                  for (int i = 0; i < cameras.Count; i++)
-                  {
-                      ApplyCameraRect(cameras[i], barWidthRatio, scaleWidth);
-                  }
-              }
-
-              private void OnBeginCameraRendering(ScriptableRenderContext context, Camera cam)
-              {
-                  if (!TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth)) return;
-                  ApplyCameraRect(cam, barWidthRatio, scaleWidth);
-              }
-
-              private void OnCameraPreCull(Camera cam)
-              {
-                  if (!TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth)) return;
-                  ApplyCameraRect(cam, barWidthRatio, scaleWidth);
-              }
-
-              private void ApplyCameraRect(Camera cam, float barWidthRatio, float scaleWidth)
-              {
-                  if (cam == null) return;
-                  if (cam.name == "PillarboxClearCamera") return;
-                  if (cam.targetTexture != null) return;
-
-                  Rect targetRect = new Rect(barWidthRatio, 0f, scaleWidth, 1f);
-                  if (cam.rect != targetRect)
-                  {
-                      cam.rect = targetRect;
-                  }
-                  cam.ResetAspect();
-              }
-
-              private void ApplyAspect(bool scanCanvases)
-              {
-                  bool needsPillarbox = TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth);
-
-                  if (needsPillarbox)
-                  {
-                      if (leftBar != null)
-                      {
-                          leftBar.anchorMin = new Vector2(0f, 0f);
-                          leftBar.anchorMax = new Vector2(barWidthRatio, 1f);
-                          leftBar.offsetMin = Vector2.zero;
-                          leftBar.offsetMax = Vector2.zero;
-                      }
-                      if (rightBar != null)
-                      {
-                          rightBar.anchorMin = new Vector2(1f - barWidthRatio, 0f);
-                          rightBar.anchorMax = new Vector2(1f, 1f);
-                          rightBar.offsetMin = Vector2.zero;
-                          rightBar.offsetMax = Vector2.zero;
-                      }
-
-                      int camCount = Camera.allCamerasCount;
-                      if (_camBuffer.Length < camCount) _camBuffer = new Camera[camCount];
-                      int filled = Camera.GetAllCameras(_camBuffer);
-                      for (int i = 0; i < filled; i++)
-                      {
-                          ApplyCameraRect(_camBuffer[i], barWidthRatio, scaleWidth);
-                      }
-                  }
-                  else
-                  {
-                      if (leftBar != null) leftBar.anchorMax = new Vector2(0f, 1f);
-                      if (rightBar != null) rightBar.anchorMin = new Vector2(1f, 0f);
-                  }
-
-                  if (scanCanvases)
-                  {
-                      ApplyOverlayCanvases(needsPillarbox, barWidthRatio);
-                  }
-              }
-
-              private void ApplyOverlayCanvases(bool needsPillarbox, float barWidthRatio)
-              {
-                  var canvases = UnityEngine.Object.FindObjectsByType<Canvas>(FindObjectsSortMode.None);
-                  foreach (var canvas in canvases)
-                  {
-                      if (canvas == null || !canvas.isRootCanvas) continue;
-                      string cName = canvas.gameObject.name;
-                      if (cName == "MobilePixelOverlayCanvas" || cName == "Aspect16By9BarCanvas") continue;
-
-                      bool isScreenOverlay = canvas.renderMode == RenderMode.ScreenSpaceOverlay ||
-                                             (canvas.renderMode == RenderMode.ScreenSpaceCamera && canvas.worldCamera == null);
-                      if (!isScreenOverlay) continue;
-
-                      var scaler = canvas.GetComponent<CanvasScaler>();
-                      if (needsPillarbox && scaler != null && scaler.uiScaleMode == CanvasScaler.ScaleMode.ScaleWithScreenSize)
-                      {
-                          if (scaler.screenMatchMode == CanvasScaler.ScreenMatchMode.MatchWidthOrHeight)
-                          {
-                              scaler.matchWidthOrHeight = 1f;
-                          }
-                          else if (scaler.screenMatchMode == CanvasScaler.ScreenMatchMode.Shrink)
-                          {
-                              scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
-                              scaler.matchWidthOrHeight = 1f;
-                          }
-                      }
-
-                      Transform existing = canvas.transform.Find("__Aspect16x9Root");
-                      RectTransform wrapper;
-                      if (existing == null)
-                      {
-                          if (!needsPillarbox) continue;
-                          var wrapperGo = new GameObject("__Aspect16x9Root", typeof(RectTransform));
-                          wrapperGo.transform.SetParent(canvas.transform, false);
-                          wrapper = wrapperGo.GetComponent<RectTransform>();
-                      }
-                      else
-                      {
-                          wrapper = existing as RectTransform;
-                      }
-
-                      if (wrapper == null) continue;
-
-                      if (needsPillarbox)
-                      {
-                          wrapper.anchorMin = new Vector2(barWidthRatio, 0f);
-                          wrapper.anchorMax = new Vector2(1f - barWidthRatio, 1f);
-                      }
-                      else
-                      {
-                          wrapper.anchorMin = Vector2.zero;
-                          wrapper.anchorMax = Vector2.one;
-                      }
-                      wrapper.offsetMin = Vector2.zero;
-                      wrapper.offsetMax = Vector2.zero;
-                      wrapper.localScale = Vector3.one;
-
-                      var toMove = new List<Transform>();
-                      for (int i = 0; i < canvas.transform.childCount; i++)
-                      {
-                          var child = canvas.transform.GetChild(i);
-                          if (child == wrapper) continue;
-                          if (child is RectTransform)
-                          {
-                              toMove.Add(child);
-                          }
-                      }
-                      for (int i = 0; i < toMove.Count; i++)
-                      {
-                          toMove[i].SetParent(wrapper, false);
-                      }
-                  }
               }
           }
 
@@ -616,6 +464,7 @@ jobs:
               [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
               private static void OnAfterSceneLoad()
               {
+                  Application.targetFrameRate = 60;
                   SceneManager.sceneLoaded -= OnSceneLoaded;
                   SceneManager.sceneLoaded += OnSceneLoaded;
                   EnsureOverlayExists();
@@ -661,37 +510,6 @@ jobs:
                   var systemGo = new GameObject("MobilePixelOverlaySystem");
                   UnityEngine.Object.DontDestroyOnLoad(systemGo);
 
-                  var clearCamGo = new GameObject("PillarboxClearCamera");
-                  clearCamGo.transform.SetParent(systemGo.transform, false);
-                  var clearCam = clearCamGo.AddComponent<Camera>();
-                  clearCam.clearFlags = CameraClearFlags.SolidColor;
-                  clearCam.backgroundColor = Color.black;
-                  clearCam.cullingMask = 0;
-                  clearCam.depth = -100;
-                  clearCam.rect = new Rect(0f, 0f, 1f, 1f);
-
-                  var barCanvasGo = new GameObject("Aspect16By9BarCanvas");
-                  barCanvasGo.transform.SetParent(systemGo.transform, false);
-                  var barCanvas = barCanvasGo.AddComponent<Canvas>();
-                  barCanvas.renderMode = RenderMode.ScreenSpaceOverlay;
-                  barCanvas.sortingOrder = 32760;
-
-                  var leftBarGo = new GameObject("LeftPillarbox");
-                  leftBarGo.transform.SetParent(barCanvasGo.transform, false);
-                  var leftBarImg = leftBarGo.AddComponent<Image>();
-                  leftBarImg.color = Color.black;
-                  leftBarImg.raycastTarget = false;
-
-                  var rightBarGo = new GameObject("RightPillarbox");
-                  rightBarGo.transform.SetParent(barCanvasGo.transform, false);
-                  var rightBarImg = rightBarGo.AddComponent<Image>();
-                  rightBarImg.color = Color.black;
-                  rightBarImg.raycastTarget = false;
-
-                  var aspectComp = systemGo.AddComponent<Aspect16By9PillarboxController>();
-                  aspectComp.leftBar = leftBarGo.GetComponent<RectTransform>();
-                  aspectComp.rightBar = rightBarGo.GetComponent<RectTransform>();
-
                   var canvasGo = new GameObject("MobilePixelOverlayCanvas");
                   canvasGo.transform.SetParent(systemGo.transform, false);
                   var canvas = canvasGo.AddComponent<Canvas>();
@@ -705,20 +523,24 @@ jobs:
 
                   canvasGo.AddComponent<GraphicRaycaster>();
 
-                  var stickRt = CreateRingButton(canvasGo.transform, "Stick_WASD", "", new Vector2(280, 280),
+                  var safeGo = new GameObject("SafeAreaRoot", typeof(RectTransform));
+                  safeGo.transform.SetParent(canvasGo.transform, false);
+                  safeGo.AddComponent<SafeAreaApplier>();
+
+                  var stickRt = CreateRingButton(safeGo.transform, "Stick_WASD", "", new Vector2(260, 260),
                       new Vector2(0f, 0f), TouchLayoutConfig.StickPos, out _);
                   stickRt.pivot = new Vector2(0.5f, 0.5f);
                   var stickImg = stickRt.GetComponent<Image>();
-                  stickImg.color = new Color(0f, 0f, 0f, 0.85f);
+                  stickImg.color = new Color(0f, 0f, 0f, 0.55f);
 
                   var knobGo = new GameObject("Stick_Knob");
                   knobGo.transform.SetParent(stickRt, false);
                   var knobRt = knobGo.AddComponent<RectTransform>();
                   knobRt.anchorMin = knobRt.anchorMax = knobRt.pivot = new Vector2(0.5f, 0.5f);
                   knobRt.anchoredPosition = Vector2.zero;
-                  knobRt.sizeDelta = new Vector2(105, 105);
+                  knobRt.sizeDelta = new Vector2(100, 100);
                   var knobImg = knobGo.AddComponent<Image>();
-                  knobImg.color = Color.black;
+                  knobImg.color = new Color(0f, 0f, 0f, 0.8f);
                   knobImg.raycastTarget = false;
 
                   var stickComp = stickRt.gameObject.AddComponent<PixelStickControl>();
@@ -727,25 +549,25 @@ jobs:
                   stickComp.knobImage = knobImg;
                   stickComp.radius = TouchLayoutConfig.StickRadius;
 
-                  var escRt = CreateRingButton(canvasGo.transform, "Btn_ESC", "≡", new Vector2(190, 190),
+                  var escRt = CreateRingButton(safeGo.transform, "Btn_ESC", "≡", new Vector2(150, 150),
                       new Vector2(1f, 1f), TouchLayoutConfig.EscPos, out var escInner);
                   var escComp = escRt.gameObject.AddComponent<PixelKeyButton>();
                   escComp.mappedKey = KeyCode.Escape;
                   escComp.feedbackImage = escInner;
 
-                  var tRt = CreateRingButton(canvasGo.transform, "Btn_T", "T", new Vector2(175, 175),
+                  var tRt = CreateRingButton(safeGo.transform, "Btn_T", "T", new Vector2(160, 160),
                       new Vector2(1f, 0f), TouchLayoutConfig.TPos, out var tInner);
                   var tComp = tRt.gameObject.AddComponent<PixelKeyButton>();
                   tComp.mappedKey = KeyCode.T;
                   tComp.feedbackImage = tInner;
 
-                  var aRt = CreateRingButton(canvasGo.transform, "Btn_A_Shift", "A", new Vector2(180, 180),
+                  var aRt = CreateRingButton(safeGo.transform, "Btn_A_Shift", "A", new Vector2(175, 175),
                       new Vector2(1f, 0f), TouchLayoutConfig.APos, out var aInner);
                   var aComp = aRt.gameObject.AddComponent<PixelKeyButton>();
                   aComp.mappedKey = KeyCode.LeftShift;
                   aComp.feedbackImage = aInner;
 
-                  var bRt = CreateRingButton(canvasGo.transform, "Btn_B_Space", "B", new Vector2(180, 180),
+                  var bRt = CreateRingButton(safeGo.transform, "Btn_B_Space", "B", new Vector2(175, 175),
                       new Vector2(1f, 0f), TouchLayoutConfig.BPos, out var bInner);
                   var bComp = bRt.gameObject.AddComponent<PixelKeyButton>();
                   bComp.mappedKey = KeyCode.Space;
@@ -767,18 +589,18 @@ jobs:
                   outerRt.sizeDelta = size;
 
                   var outerImg = outer.AddComponent<Image>();
-                  outerImg.color = Color.black;
+                  outerImg.color = new Color(0f, 0f, 0f, 0.55f);
 
                   var inner = new GameObject("Inner");
                   inner.transform.SetParent(outer.transform, false);
                   var innerRt = inner.AddComponent<RectTransform>();
                   innerRt.anchorMin = Vector2.zero;
                   innerRt.anchorMax = Vector2.one;
-                  innerRt.offsetMin = new Vector2(14, 14);
-                  innerRt.offsetMax = new Vector2(-14, -14);
+                  innerRt.offsetMin = new Vector2(12, 12);
+                  innerRt.offsetMax = new Vector2(-12, -12);
 
                   innerImg = inner.AddComponent<Image>();
-                  innerImg.color = Color.white;
+                  innerImg.color = new Color(1f, 1f, 1f, 0.7f);
                   innerImg.raycastTarget = false;
 
                   if (!string.IsNullOrEmpty(label))
@@ -789,9 +611,9 @@ jobs:
                       txt.text = label;
                       txt.alignment = TextAnchor.MiddleCenter;
                       txt.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-                      txt.fontSize = 84;
+                      txt.fontSize = 76;
                       txt.fontStyle = FontStyle.Bold;
-                      txt.color = Color.black;
+                      txt.color = new Color(0f, 0f, 0f, 0.85f);
                       txt.raycastTarget = false;
 
                       var txtRt = txtGo.GetComponent<RectTransform>();
@@ -808,17 +630,65 @@ jobs:
           python3 - << 'PY'
           import glob, re
 
+          def disable_set_resolution_on_ios(code):
+              out = []
+              i = 0
+              n = len(code)
+              pattern = re.compile(r'(?<![.\w])(?:UnityEngine\.)?Screen\.SetResolution\s*\(')
+              while True:
+                  m = pattern.search(code, i)
+                  if not m:
+                      out.append(code[i:])
+                      break
+                  start = m.start()
+                  line_start = code.rfind('\n', 0, start) + 1
+                  prefix = code[line_start:start]
+                  if '//' in prefix or prefix.strip().startswith('*') or '=>' in prefix:
+                      out.append(code[i:m.end()])
+                      i = m.end()
+                      continue
+
+                  depth = 1
+                  j = m.end()
+                  in_str = None
+                  while j < n and depth > 0:
+                      ch = code[j]
+                      if in_str:
+                          if ch == '\\' and j + 1 < n:
+                              j += 2
+                              continue
+                          if ch == in_str:
+                              in_str = None
+                      else:
+                          if ch in ('"', "'"):
+                              in_str = ch
+                          elif ch == '(':
+                              depth += 1
+                          elif ch == ')':
+                              depth -= 1
+                      j += 1
+
+                  k = j
+                  while k < n and code[k] in ' \t\r\n':
+                      k += 1
+                  if depth == 0 and k < n and code[k] == ';':
+                      call_stmt = code[start:k + 1]
+                      out.append(code[i:start])
+                      out.append('\n#if !UNITY_IOS\n' + call_stmt + '\n#else\n{}\n#endif\n')
+                      i = k + 1
+                  else:
+                      out.append(code[i:m.end()])
+                      i = m.end()
+              return ''.join(out)
+
           patched_count = 0
-          input_candidates = []
+          res_patched_count = 0
           for path in glob.glob("Assets/**/*.cs", recursive=True):
               norm = path.replace("\\", "/")
               if "/Editor/" in norm or "/Plugins/" in norm or norm.endswith("TouchKeyboardEmulatorRuntime.cs"):
                   continue
               with open(path, "r", encoding="utf-8", errors="ignore") as f:
                   src = f.read()
-
-              if any(k in src for k in ["Keyboard.current", "InputSystem", "KeyCode.", "GetKey", "GetAxis", "GetButton", "PollInput", "SampleInput"]):
-                  input_candidates.append(norm)
 
               orig = src
               src = re.sub(r'(?<![.\w])Input\.GetKeyDown\s*\(', 'TouchKeyEmulatorState.IsKeyDown(', src)
@@ -850,13 +720,19 @@ jobs:
                   src
               )
 
+              after_res = disable_set_resolution_on_ios(src)
+              if after_res != src:
+                  res_patched_count += 1
+                  print("Protected Screen.SetResolution:", path)
+              src = after_res
+
               if src != orig:
                   with open(path, "w", encoding="utf-8") as f:
                       f.write(src)
                   patched_count += 1
                   print("Patched:", path)
           print("Total patched files:", patched_count)
-          print("Input candidate files:", input_candidates[:40])
+          print("Total Screen.SetResolution protected files:", res_patched_count)
           PY
 
           cat << 'EOF' > Assets/Editor/CIBuilder.cs
