@@ -13,17 +13,6 @@ jobs:
         with:
           lfs: true
 
-      - name: Check Photon Server Settings
-        run: |
-          echo "=== GIT COMMIT ==="
-          git log -n 3 --oneline || true
-          echo "=== BUNDLE VERSION ==="
-          grep -n "bundleVersion:" ProjectSettings/ProjectSettings.asset || true
-          echo "=== PHOTON SERVER SETTINGS ==="
-          find Assets -iname "*PhotonServerSettings*.asset" -print -exec grep -E "(AppId|AppVersion|FixedRegion|UseNameServer|Protocol|Server:)" {} + || true
-          echo "=== NETWORK VERSION LINES ==="
-          grep -rnE "(AppVersion|GameVersion|AppIdQuantum|AppIdRealtime)" Assets/Scripts/ 2>/dev/null | head -n 40 || true
-
       - name: Cache Unity Library
         uses: actions/cache@v4
         with:
@@ -31,7 +20,7 @@ jobs:
           key: Library-iOS-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
           restore-keys: Library-iOS-
 
-      - name: Inject Touch Emulator and iOS Display Protection
+      - name: Patch Server Version, Touch Emulator, and Clean 16:9
         run: |
           set -e
           find Assets/Plugins -iname "*discord*" -exec rm -rf {} + 2>/dev/null || true
@@ -46,15 +35,16 @@ jobs:
           using UnityEngine.SceneManagement;
           using UnityEngine.InputSystem;
           using UnityEngine.InputSystem.LowLevel;
+          using UnityEngine.Rendering;
 
           public static class TouchLayoutConfig
           {
-              public static readonly Vector2 StickPos = new Vector2(210f, 210f);
+              public static readonly Vector2 StickPos = new Vector2(195f, 200f);
               public static readonly float StickRadius = 68f;
-              public static readonly Vector2 EscPos = new Vector2(-40f, -40f);
-              public static readonly Vector2 TPos = new Vector2(-70f, 320f);
-              public static readonly Vector2 APos = new Vector2(-280f, 180f);
-              public static readonly Vector2 BPos = new Vector2(-70f, 95f);
+              public static readonly Vector2 EscPos = new Vector2(-35f, -35f);
+              public static readonly Vector2 TPos = new Vector2(-60f, 315f);
+              public static readonly Vector2 APos = new Vector2(-265f, 175f);
+              public static readonly Vector2 BPos = new Vector2(-60f, 90f);
           }
 
           public static class TouchKeyEmulatorState
@@ -405,6 +395,151 @@ jobs:
               }
           }
 
+          [DefaultExecutionOrder(10000)]
+          public class Clean16By9ViewportController : MonoBehaviour
+          {
+              public Camera clearCamera;
+              public Camera uiCamera;
+              public RectTransform leftBar;
+              public RectTransform rightBar;
+
+              private Camera[] _camBuffer = new Camera[16];
+              private int _lastCanvasScanFrame = -999;
+
+              private void OnEnable()
+              {
+                  RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
+                  Camera.onPreCull += OnCameraPreCull;
+                  SceneManager.sceneLoaded += OnSceneLoaded;
+              }
+
+              private void OnDisable()
+              {
+                  RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
+                  Camera.onPreCull -= OnCameraPreCull;
+                  SceneManager.sceneLoaded -= OnSceneLoaded;
+              }
+
+              private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+              {
+                  _lastCanvasScanFrame = -999;
+                  ApplyViewport(true);
+              }
+
+              private void LateUpdate()
+              {
+                  bool scanCanvases = (Time.frameCount - _lastCanvasScanFrame) >= 15;
+                  if (scanCanvases) _lastCanvasScanFrame = Time.frameCount;
+                  ApplyViewport(scanCanvases);
+              }
+
+              private bool TryGet16By9Rect(out float barWidthRatio, out float scaleWidth)
+              {
+                  barWidthRatio = 0f;
+                  scaleWidth = 1f;
+                  if (Screen.height <= 0) return false;
+
+                  float targetAspect = 16f / 9f;
+                  float currentAspect = (float)Screen.width / Screen.height;
+                  if (currentAspect <= targetAspect + 0.01f) return false;
+
+                  scaleWidth = targetAspect / currentAspect;
+                  barWidthRatio = (1f - scaleWidth) * 0.5f;
+                  return true;
+              }
+
+              private void OnBeginCameraRendering(ScriptableRenderContext context, Camera cam)
+              {
+                  if (!TryGet16By9Rect(out float barWidthRatio, out float scaleWidth)) return;
+                  ApplyCameraRect(cam, barWidthRatio, scaleWidth);
+              }
+
+              private void OnCameraPreCull(Camera cam)
+              {
+                  if (!TryGet16By9Rect(out float barWidthRatio, out float scaleWidth)) return;
+                  ApplyCameraRect(cam, barWidthRatio, scaleWidth);
+              }
+
+              private void ApplyCameraRect(Camera cam, float barWidthRatio, float scaleWidth)
+              {
+                  if (cam == null || cam == clearCamera) return;
+                  if (cam.targetTexture != null) return;
+
+                  if (cam != uiCamera && cam.rect.width > 0.05f && cam.rect.width < scaleWidth - 0.02f)
+                  {
+                      return;
+                  }
+
+                  Rect targetRect = new Rect(barWidthRatio, 0f, scaleWidth, 1f);
+                  if (cam.rect != targetRect)
+                  {
+                      cam.rect = targetRect;
+                  }
+              }
+
+              private void ApplyViewport(bool scanCanvases)
+              {
+                  bool needsPillarbox = TryGet16By9Rect(out float barWidthRatio, out float scaleWidth);
+
+                  if (needsPillarbox)
+                  {
+                      if (leftBar != null)
+                      {
+                          leftBar.anchorMin = new Vector2(0f, 0f);
+                          leftBar.anchorMax = new Vector2(barWidthRatio, 1f);
+                          leftBar.offsetMin = Vector2.zero;
+                          leftBar.offsetMax = Vector2.zero;
+                      }
+                      if (rightBar != null)
+                      {
+                          rightBar.anchorMin = new Vector2(1f - barWidthRatio, 0f);
+                          rightBar.anchorMax = new Vector2(1f, 1f);
+                          rightBar.offsetMin = Vector2.zero;
+                          rightBar.offsetMax = Vector2.zero;
+                      }
+
+                      int camCount = Camera.allCamerasCount;
+                      if (_camBuffer.Length < camCount) _camBuffer = new Camera[camCount];
+                      int filled = Camera.GetAllCameras(_camBuffer);
+                      for (int i = 0; i < filled; i++)
+                      {
+                          ApplyCameraRect(_camBuffer[i], barWidthRatio, scaleWidth);
+                      }
+                  }
+                  else
+                  {
+                      if (leftBar != null) leftBar.anchorMax = new Vector2(0f, 1f);
+                      if (rightBar != null) rightBar.anchorMin = new Vector2(1f, 0f);
+                      if (uiCamera != null) uiCamera.rect = new Rect(0f, 0f, 1f, 1f);
+                  }
+
+                  if (scanCanvases && uiCamera != null)
+                  {
+                      AttachGameCanvasesToUICamera();
+                  }
+              }
+
+              private void AttachGameCanvasesToUICamera()
+              {
+                  var canvases = UnityEngine.Object.FindObjectsByType<Canvas>(FindObjectsSortMode.None);
+                  foreach (var canvas in canvases)
+                  {
+                      if (canvas == null || !canvas.isRootCanvas) continue;
+                      string cName = canvas.gameObject.name;
+                      if (cName == "MobilePixelOverlayCanvas" || cName == "Aspect16By9BarCanvas") continue;
+
+                      if (canvas.renderMode == RenderMode.ScreenSpaceOverlay ||
+                          (canvas.renderMode == RenderMode.ScreenSpaceCamera && canvas.worldCamera == null))
+                      {
+                          canvas.renderMode = RenderMode.ScreenSpaceCamera;
+                          canvas.worldCamera = uiCamera;
+                          canvas.planeDistance = 100f;
+                          uiCamera.cullingMask |= (1 << canvas.gameObject.layer);
+                      }
+                  }
+              }
+          }
+
           public class InGameVisibilityController : MonoBehaviour
           {
               public GameObject overlayRoot;
@@ -509,6 +644,50 @@ jobs:
 
                   var systemGo = new GameObject("MobilePixelOverlaySystem");
                   UnityEngine.Object.DontDestroyOnLoad(systemGo);
+
+                  var clearCamGo = new GameObject("PillarboxClearCamera");
+                  clearCamGo.transform.SetParent(systemGo.transform, false);
+                  var clearCam = clearCamGo.AddComponent<Camera>();
+                  clearCam.clearFlags = CameraClearFlags.SolidColor;
+                  clearCam.backgroundColor = Color.black;
+                  clearCam.cullingMask = 0;
+                  clearCam.depth = -100f;
+                  clearCam.rect = new Rect(0f, 0f, 1f, 1f);
+
+                  var uiCamGo = new GameObject("Aspect16By9UICamera");
+                  uiCamGo.transform.SetParent(systemGo.transform, false);
+                  var uiCam = uiCamGo.AddComponent<Camera>();
+                  uiCam.orthographic = true;
+                  uiCam.orthographicSize = 5f;
+                  uiCam.nearClipPlane = 0.1f;
+                  uiCam.farClipPlane = 1000f;
+                  uiCam.clearFlags = CameraClearFlags.Depth;
+                  uiCam.cullingMask = 1 << 5;
+                  uiCam.depth = 50f;
+
+                  var barCanvasGo = new GameObject("Aspect16By9BarCanvas");
+                  barCanvasGo.transform.SetParent(systemGo.transform, false);
+                  var barCanvas = barCanvasGo.AddComponent<Canvas>();
+                  barCanvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                  barCanvas.sortingOrder = 100;
+
+                  var leftBarGo = new GameObject("LeftPillarbox");
+                  leftBarGo.transform.SetParent(barCanvasGo.transform, false);
+                  var leftBarImg = leftBarGo.AddComponent<Image>();
+                  leftBarImg.color = Color.black;
+                  leftBarImg.raycastTarget = false;
+
+                  var rightBarGo = new GameObject("RightPillarbox");
+                  rightBarGo.transform.SetParent(barCanvasGo.transform, false);
+                  var rightBarImg = rightBarGo.AddComponent<Image>();
+                  rightBarImg.color = Color.black;
+                  rightBarImg.raycastTarget = false;
+
+                  var viewportComp = systemGo.AddComponent<Clean16By9ViewportController>();
+                  viewportComp.clearCamera = clearCam;
+                  viewportComp.uiCamera = uiCam;
+                  viewportComp.leftBar = leftBarGo.GetComponent<RectTransform>();
+                  viewportComp.rightBar = rightBarGo.GetComponent<RectTransform>();
 
                   var canvasGo = new GameObject("MobilePixelOverlayCanvas");
                   canvasGo.transform.SetParent(systemGo.transform, false);
@@ -628,7 +807,23 @@ jobs:
           EOF
 
           python3 - << 'PY'
-          import glob, re
+          import glob, os, re
+
+          nh_path = "Assets/Scripts/Networking/NetworkHandler.cs"
+          if os.path.exists(nh_path):
+              with open(nh_path, "r", encoding="utf-8", errors="ignore") as f:
+                  nh_src = f.read()
+              nh_new = re.sub(
+                  r'GameVersion\.Current\.ToStringIgnoreHotfix\(\)\s*\+\s*buildIdentifier',
+                  'GameVersion.Current.ToStringIgnoreHotfix()',
+                  nh_src
+              )
+              if nh_new != nh_src:
+                  with open(nh_path, "w", encoding="utf-8") as f:
+                      f.write(nh_new)
+                  print("SUCCESS: Matched official AppVersion in NetworkHandler.cs")
+              else:
+                  print("WARNING: AppVersion + buildIdentifier pattern not found in NetworkHandler.cs")
 
           def disable_set_resolution_on_ios(code):
               out = []
@@ -824,7 +1019,7 @@ jobs:
             -sdk iphoneos \
             -derivedDataPath DerivedData \
             CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             build
 
