@@ -821,31 +821,31 @@ jobs:
                   input_candidates.append(norm)
 
               orig = src
-              src = re.sub(r'\bInput\.GetKeyDown\s*\(', 'TouchKeyEmulatorState.IsKeyDown(', src)
-              src = re.sub(r'\bInput\.GetKeyUp\s*\(', 'TouchKeyEmulatorState.IsKeyUp(', src)
-              src = re.sub(r'\bInput\.GetKey\s*\(', 'TouchKeyEmulatorState.IsKeyHeld(', src)
+              src = re.sub(r'(?<![.\w])Input\.GetKeyDown\s*\(', 'TouchKeyEmulatorState.IsKeyDown(', src)
+              src = re.sub(r'(?<![.\w])Input\.GetKeyUp\s*\(', 'TouchKeyEmulatorState.IsKeyUp(', src)
+              src = re.sub(r'(?<![.\w])Input\.GetKey\s*\(', 'TouchKeyEmulatorState.IsKeyHeld(', src)
               src = re.sub(
-                  r'\bInput\.GetButtonDown\s*\(\s*([^)]+)\s*\)',
+                  r'(?<![.\w])Input\.GetButtonDown\s*\(\s*([^)]+)\s*\)',
                   r'TouchKeyEmulatorState.IsButtonDown(\1, Input.GetButtonDown(\1))',
                   src
               )
               src = re.sub(
-                  r'\bInput\.GetButtonUp\s*\(\s*([^)]+)\s*\)',
+                  r'(?<![.\w])Input\.GetButtonUp\s*\(\s*([^)]+)\s*\)',
                   r'TouchKeyEmulatorState.IsButtonUp(\1, Input.GetButtonUp(\1))',
                   src
               )
               src = re.sub(
-                  r'\bInput\.GetButton\s*\(\s*([^)]+)\s*\)',
+                  r'(?<![.\w])Input\.GetButton\s*\(\s*([^)]+)\s*\)',
                   r'TouchKeyEmulatorState.IsButtonHeld(\1, Input.GetButton(\1))',
                   src
               )
               src = re.sub(
-                  r'\bInput\.GetAxisRaw\s*\(\s*("Horizontal"|"Vertical")\s*\)',
+                  r'(?<![.\w])Input\.GetAxisRaw\s*\(\s*("Horizontal"|"Vertical")\s*\)',
                   r'TouchKeyEmulatorState.GetAxis(\1, Input.GetAxisRaw(\1))',
                   src
               )
               src = re.sub(
-                  r'\bInput\.GetAxis\s*\(\s*("Horizontal"|"Vertical")\s*\)',
+                  r'(?<![.\w])Input\.GetAxis\s*\(\s*("Horizontal"|"Vertical")\s*\)',
                   r'TouchKeyEmulatorState.GetAxis(\1, Input.GetAxis(\1))',
                   src
               )
@@ -930,5 +930,36 @@ jobs:
           set -e
           cat "$UNITY_LOG"
           if [ "$EXIT_CODE" -ne 0 ]; then
-            echo "=== LAST 60 LINES OF UNITY LOG ==="
-            tail -n 60 "$UNITY
+            echo "=== FILTERED ERRORS FROM UNITY LOG ==="
+            grep -E -i "(error CS|BuildFailedException|Aborting|Exception:|Scripts have compiler errors|executeMethod|Build Player|iOS support|License|Failed)" "$UNITY_LOG" | tail -n 80 || true
+            echo "=== LAST 150 LINES OF UNITY LOG ==="
+            tail -n 150 "$UNITY_LOG" || true
+            exit "$EXIT_CODE"
+          fi
+        shell: bash
+
+      - name: Build and package unsigned IPA
+        run: |
+          set -e
+          cd build/iOS
+          xcodebuild -project Unity-iPhone.xcodeproj \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          rm -rf Payload
+          mkdir -p Payload
+          cp -r DerivedData/Build/Products/Release-iphoneos/*.app Payload/
+          zip -r ../../MarioVsLuigi-Unsigned.ipa Payload
+        shell: bash
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MarioVsLuigi-iOS-IPA
+          path: MarioVsLuigi-Unsigned.ipa
