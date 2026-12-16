@@ -35,6 +35,7 @@ jobs:
           using UnityEngine.SceneManagement;
           using UnityEngine.InputSystem;
           using UnityEngine.InputSystem.LowLevel;
+          using UnityEngine.Rendering;
 
           public static class TouchLayoutConfig
           {
@@ -351,22 +352,101 @@ jobs:
               }
           }
 
+          [DefaultExecutionOrder(10000)]
           public class Aspect16By9PillarboxController : MonoBehaviour
           {
               public RectTransform leftBar;
               public RectTransform rightBar;
 
+              private Camera[] _camBuffer = new Camera[16];
+              private int _lastCanvasScanFrame = -999;
+
+              private void OnEnable()
+              {
+                  RenderPipelineManager.beginContextRendering += OnBeginContextRendering;
+                  RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
+                  Camera.onPreCull += OnCameraPreCull;
+                  SceneManager.sceneLoaded += OnSceneLoaded;
+              }
+
+              private void OnDisable()
+              {
+                  RenderPipelineManager.beginContextRendering -= OnBeginContextRendering;
+                  RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
+                  Camera.onPreCull -= OnCameraPreCull;
+                  SceneManager.sceneLoaded -= OnSceneLoaded;
+              }
+
+              private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+              {
+                  _lastCanvasScanFrame = -999;
+                  ApplyAspect(true);
+              }
+
               private void LateUpdate()
               {
-                  if (Screen.height <= 0) return;
+                  bool scanCanvases = (Time.frameCount - _lastCanvasScanFrame) >= 15;
+                  if (scanCanvases) _lastCanvasScanFrame = Time.frameCount;
+                  ApplyAspect(scanCanvases);
+              }
+
+              private bool TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth)
+              {
+                  barWidthRatio = 0f;
+                  scaleWidth = 1f;
+                  if (Screen.height <= 0) return false;
+
                   float targetAspect = 16f / 9f;
                   float currentAspect = (float)Screen.width / Screen.height;
+                  if (currentAspect <= targetAspect + 0.01f) return false;
 
-                  if (currentAspect > targetAspect + 0.01f)
+                  scaleWidth = targetAspect / currentAspect;
+                  barWidthRatio = (1f - scaleWidth) * 0.5f;
+                  return true;
+              }
+
+              private void OnBeginContextRendering(ScriptableRenderContext context, List<Camera> cameras)
+              {
+                  if (!TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth)) return;
+                  if (cameras == null) return;
+                  for (int i = 0; i < cameras.Count; i++)
                   {
-                      float scaleWidth = targetAspect / currentAspect;
-                      float barWidthRatio = (1f - scaleWidth) * 0.5f;
+                      ApplyCameraRect(cameras[i], barWidthRatio, scaleWidth);
+                  }
+              }
 
+              private void OnBeginCameraRendering(ScriptableRenderContext context, Camera cam)
+              {
+                  if (!TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth)) return;
+                  ApplyCameraRect(cam, barWidthRatio, scaleWidth);
+              }
+
+              private void OnCameraPreCull(Camera cam)
+              {
+                  if (!TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth)) return;
+                  ApplyCameraRect(cam, barWidthRatio, scaleWidth);
+              }
+
+              private void ApplyCameraRect(Camera cam, float barWidthRatio, float scaleWidth)
+              {
+                  if (cam == null) return;
+                  if (cam.name == "PillarboxClearCamera") return;
+                  if (cam.targetTexture != null) return;
+
+                  Rect targetRect = new Rect(barWidthRatio, 0f, scaleWidth, 1f);
+                  if (cam.rect != targetRect)
+                  {
+                      cam.rect = targetRect;
+                  }
+                  cam.ResetAspect();
+              }
+
+              private void ApplyAspect(bool scanCanvases)
+              {
+                  bool needsPillarbox = TryGetPillarboxRatios(out float barWidthRatio, out float scaleWidth);
+
+                  if (needsPillarbox)
+                  {
                       if (leftBar != null)
                       {
                           leftBar.anchorMin = new Vector2(0f, 0f);
@@ -382,18 +462,97 @@ jobs:
                           rightBar.offsetMax = Vector2.zero;
                       }
 
-                      var cams = UnityEngine.Object.FindObjectsByType<Camera>(FindObjectsSortMode.None);
-                      foreach (var cam in cams)
+                      int camCount = Camera.allCamerasCount;
+                      if (_camBuffer.Length < camCount) _camBuffer = new Camera[camCount];
+                      int filled = Camera.GetAllCameras(_camBuffer);
+                      for (int i = 0; i < filled; i++)
                       {
-                          if (cam == null) continue;
-                          if (cam.name.Contains("Overlay")) continue;
-                          cam.rect = new Rect(barWidthRatio, 0f, scaleWidth, 1f);
+                          ApplyCameraRect(_camBuffer[i], barWidthRatio, scaleWidth);
                       }
                   }
                   else
                   {
                       if (leftBar != null) leftBar.anchorMax = new Vector2(0f, 1f);
                       if (rightBar != null) rightBar.anchorMin = new Vector2(1f, 0f);
+                  }
+
+                  if (scanCanvases)
+                  {
+                      ApplyOverlayCanvases(needsPillarbox, barWidthRatio);
+                  }
+              }
+
+              private void ApplyOverlayCanvases(bool needsPillarbox, float barWidthRatio)
+              {
+                  var canvases = UnityEngine.Object.FindObjectsByType<Canvas>(FindObjectsSortMode.None);
+                  foreach (var canvas in canvases)
+                  {
+                      if (canvas == null || !canvas.isRootCanvas) continue;
+                      string cName = canvas.gameObject.name;
+                      if (cName == "MobilePixelOverlayCanvas" || cName == "Aspect16By9BarCanvas") continue;
+
+                      bool isScreenOverlay = canvas.renderMode == RenderMode.ScreenSpaceOverlay ||
+                                             (canvas.renderMode == RenderMode.ScreenSpaceCamera && canvas.worldCamera == null);
+                      if (!isScreenOverlay) continue;
+
+                      var scaler = canvas.GetComponent<CanvasScaler>();
+                      if (needsPillarbox && scaler != null && scaler.uiScaleMode == CanvasScaler.ScaleMode.ScaleWithScreenSize)
+                      {
+                          if (scaler.screenMatchMode == CanvasScaler.ScreenMatchMode.MatchWidthOrHeight)
+                          {
+                              scaler.matchWidthOrHeight = 1f;
+                          }
+                          else if (scaler.screenMatchMode == CanvasScaler.ScreenMatchMode.Shrink)
+                          {
+                              scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
+                              scaler.matchWidthOrHeight = 1f;
+                          }
+                      }
+
+                      Transform existing = canvas.transform.Find("__Aspect16x9Root");
+                      RectTransform wrapper;
+                      if (existing == null)
+                      {
+                          if (!needsPillarbox) continue;
+                          var wrapperGo = new GameObject("__Aspect16x9Root", typeof(RectTransform));
+                          wrapperGo.transform.SetParent(canvas.transform, false);
+                          wrapper = wrapperGo.GetComponent<RectTransform>();
+                      }
+                      else
+                      {
+                          wrapper = existing as RectTransform;
+                      }
+
+                      if (wrapper == null) continue;
+
+                      if (needsPillarbox)
+                      {
+                          wrapper.anchorMin = new Vector2(barWidthRatio, 0f);
+                          wrapper.anchorMax = new Vector2(1f - barWidthRatio, 1f);
+                      }
+                      else
+                      {
+                          wrapper.anchorMin = Vector2.zero;
+                          wrapper.anchorMax = Vector2.one;
+                      }
+                      wrapper.offsetMin = Vector2.zero;
+                      wrapper.offsetMax = Vector2.zero;
+                      wrapper.localScale = Vector3.one;
+
+                      var toMove = new List<Transform>();
+                      for (int i = 0; i < canvas.transform.childCount; i++)
+                      {
+                          var child = canvas.transform.GetChild(i);
+                          if (child == wrapper) continue;
+                          if (child is RectTransform)
+                          {
+                              toMove.Add(child);
+                          }
+                      }
+                      for (int i = 0; i < toMove.Count; i++)
+                      {
+                          toMove[i].SetParent(wrapper, false);
+                      }
                   }
               }
           }
@@ -502,7 +661,15 @@ jobs:
                   var systemGo = new GameObject("MobilePixelOverlaySystem");
                   UnityEngine.Object.DontDestroyOnLoad(systemGo);
 
-                  // 16:9 비율 유지용 필러박스 캔버스 (잘림 방지 + 검은 여백)
+                  var clearCamGo = new GameObject("PillarboxClearCamera");
+                  clearCamGo.transform.SetParent(systemGo.transform, false);
+                  var clearCam = clearCamGo.AddComponent<Camera>();
+                  clearCam.clearFlags = CameraClearFlags.SolidColor;
+                  clearCam.backgroundColor = Color.black;
+                  clearCam.cullingMask = 0;
+                  clearCam.depth = -100;
+                  clearCam.rect = new Rect(0f, 0f, 1f, 1f);
+
                   var barCanvasGo = new GameObject("Aspect16By9BarCanvas");
                   barCanvasGo.transform.SetParent(systemGo.transform, false);
                   var barCanvas = barCanvasGo.AddComponent<Canvas>();
@@ -700,6 +867,7 @@ jobs:
           {
               public static void BuildiOS()
               {
+                  PlayerSettings.iOS.targetOSVersionString = "13.0";
                   var scenes = EditorBuildSettings.scenes
                       .Where(s => s.enabled)
                       .Select(s => s.path)
@@ -720,14 +888,37 @@ jobs:
           UNITY_CHANGESET=$(grep m_EditorVersionWithRevision: ProjectSettings/ProjectVersion.txt | sed -E 's/.*\(([^)]+)\).*/\1/' | tr -d '\r')
           echo "Detected Unity Version: [$UNITY_VERSION], Changeset: [$UNITY_CHANGESET]"
 
-          brew install --cask unity-hub
-          HUB="/Applications/Unity Hub.app/Contents/MacOS/Unity Hub"
-          "$HUB" -- --headless install --version "$UNITY_VERSION" --changeset "$UNITY_CHANGESET" --module ios --cm
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then
+            EDITOR_PKG_DIR="MacEditorInstallerArm64"
+          else
+            EDITOR_PKG_DIR="MacEditorInstaller"
+          fi
 
-          LIC_CLIENT="/Applications/Unity/Hub/Editor/$UNITY_VERSION/Unity.app/Contents/Helpers/UnityLicensingClient.app/Contents/MacOS/Unity.Licensing.Client"
+          EDITOR_URL="https://download.unity3d.com/download_unity/${UNITY_CHANGESET}/${EDITOR_PKG_DIR}/Unity-${UNITY_VERSION}.pkg"
+          IOS_URL="https://download.unity3d.com/download_unity/${UNITY_CHANGESET}/MacEditorTargetInstaller/UnitySetup-iOS-Support-for-Editor-${UNITY_VERSION}.pkg"
+
+          echo "Downloading Unity Editor: $EDITOR_URL"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/Unity.pkg "$EDITOR_URL"
+          echo "Downloading iOS Support: $IOS_URL"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/Unity-iOS.pkg "$IOS_URL"
+
+          sudo installer -pkg /tmp/Unity.pkg -target /
+          sudo installer -pkg /tmp/Unity-iOS.pkg -target /
+          rm -f /tmp/Unity.pkg /tmp/Unity-iOS.pkg
+
+          UNITY_BIN="/Applications/Unity/Unity.app/Contents/MacOS/Unity"
+          if [ ! -x "$UNITY_BIN" ]; then
+            UNITY_BIN=$(find /Applications/Unity -path "*/Unity.app/Contents/MacOS/Unity" -type f 2>/dev/null | head -n 1)
+          fi
+
+          LIC_CLIENT="/Applications/Unity/Unity.app/Contents/Helpers/UnityLicensingClient.app/Contents/MacOS/Unity.Licensing.Client"
+          if [ ! -x "$LIC_CLIENT" ]; then
+            LIC_CLIENT=$(find /Applications/Unity -name "Unity.Licensing.Client" -type f 2>/dev/null | head -n 1)
+          fi
+
           "$LIC_CLIENT" --activate-all --include-personal --username "$UNITY_EMAIL" --password "$UNITY_PASSWORD"
 
-          UNITY_BIN="/Applications/Unity/Hub/Editor/$UNITY_VERSION/Unity.app/Contents/MacOS/Unity"
           UNITY_LOG="/tmp/unity_build.log"
           set +e
           "$UNITY_BIN" -batchmode -nographics -quit \
@@ -740,33 +931,4 @@ jobs:
           cat "$UNITY_LOG"
           if [ "$EXIT_CODE" -ne 0 ]; then
             echo "=== LAST 60 LINES OF UNITY LOG ==="
-            tail -n 60 "$UNITY_LOG" || true
-            exit "$EXIT_CODE"
-          fi
-        shell: bash
-
-      - name: Build and package unsigned IPA
-        run: |
-          set -e
-          cd build/iOS
-          xcodebuild -project Unity-iPhone.xcodeproj \
-            -scheme Unity-iPhone \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath DerivedData \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-
-          rm -rf Payload
-          mkdir -p Payload
-          cp -r DerivedData/Build/Products/Release-iphoneos/*.app Payload/
-          zip -r ../../MarioVsLuigi-Unsigned.ipa Payload
-        shell: bash
-
-      - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: MarioVsLuigi-iOS-IPA
-          path: MarioVsLuigi-Unsigned.ipa
+            tail -n 60 "$UNITY
