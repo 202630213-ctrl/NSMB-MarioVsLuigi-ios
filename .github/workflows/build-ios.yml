@@ -24,10 +24,14 @@ jobs:
         with:
           lfs: true
 
-      - name: Check BuildIdentifier Asset
+      - name: Check Networking Files
         run: |
-          echo "=== BUILD IDENTIFIER FILES ==="
-          find Assets -iname "*BuildIdentifier*" -print -exec head -n 40 {} + 2>/dev/null || true
+          echo "=== NETWORKING FOLDER ==="
+          ls -la Assets/Scripts/Networking/ || true
+          echo "=== AUTHENTICATION HANDLER ==="
+          cat Assets/Scripts/Networking/AuthenticationHandler.cs 2>/dev/null | head -n 90 || true
+          echo "=== NETWORK KEYWORDS ==="
+          grep -rnE "(AppId|AppVersion|BuildIdentifier|vanilla|ConnectUsingSettings|JoinLobby|TypedLobby|CustomRoomProperties|Server:|Cluster)" Assets/Scripts/Networking/ 2>/dev/null | head -n 60 || true
 
       - name: Cache Unity Library
         uses: actions/cache@v4
@@ -36,7 +40,7 @@ jobs:
           key: Library-iOS-${{ hashFiles('Assets/**', 'Packages/**', 'ProjectSettings/**') }}
           restore-keys: Library-iOS-
 
-      - name: Inject Native 16:9, Touch Emulator, and Diagnostics
+      - name: Inject Native 16:9, Net Version Switcher, and Touch Emulator
         run: |
           set -e
           find Assets/Plugins -iname "*discord*" -exec rm -rf {} + 2>/dev/null || true
@@ -156,6 +160,7 @@ jobs:
 
           cat << 'EOF' > Assets/Scripts/TouchKeyboardEmulatorRuntime.cs
           using System;
+          using System.Collections;
           using System.Collections.Generic;
           using System.Reflection;
           using UnityEngine;
@@ -164,6 +169,34 @@ jobs:
           using UnityEngine.SceneManagement;
           using UnityEngine.InputSystem;
           using UnityEngine.InputSystem.LowLevel;
+
+          public static class NetDebugConfig
+          {
+              public static int Mode = 0; // 0: default (2.2.1-vanilla), 1: 2.2.1, 2: 2.2.1.0, 3: 2.2.1.0-vanilla
+              public static string LastAppliedVersion = "";
+
+              public static string GetAppVersion(string originalDefault, string baseNoHotfix, string fullWithHotfix, string buildIdentifier)
+              {
+                  string result;
+                  switch (Mode)
+                  {
+                      case 1:
+                          result = baseNoHotfix;
+                          break;
+                      case 2:
+                          result = fullWithHotfix;
+                          break;
+                      case 3:
+                          result = fullWithHotfix + buildIdentifier;
+                          break;
+                      default:
+                          result = originalDefault;
+                          break;
+                  }
+                  LastAppliedVersion = result;
+                  return result;
+              }
+          }
 
           public static class TouchLayoutConfig
           {
@@ -527,7 +560,9 @@ jobs:
           {
               public GameObject statusRoot;
               public Text statusText;
+              public Text buttonText;
               private float _nextUpdate;
+              private float _nextSwitchAllowed;
               private Type _nhType;
               private bool _searched;
 
@@ -546,11 +581,60 @@ jobs:
                   return null;
               }
 
+              private void EnsureNetworkHandlerType()
+              {
+                  if (_searched) return;
+                  _searched = true;
+                  foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                  {
+                      _nhType = asm.GetType("NSMB.Networking.NetworkHandler");
+                      if (_nhType != null) break;
+                  }
+              }
+
               public void SetVisible(bool visible)
               {
                   if (statusRoot != null && statusRoot.activeSelf != visible)
                   {
                       statusRoot.SetActive(visible);
+                  }
+              }
+
+              public void OnNextVersionClicked()
+              {
+                  if (Time.unscaledTime < _nextSwitchAllowed) return;
+                  _nextSwitchAllowed = Time.unscaledTime + 1.5f;
+
+                  NetDebugConfig.Mode = (NetDebugConfig.Mode + 1) % 4;
+                  if (buttonText != null)
+                  {
+                      buttonText.text = "NEXT VER (" + NetDebugConfig.Mode + ")";
+                  }
+
+                  try
+                  {
+                      EnsureNetworkHandlerType();
+                      if (_nhType != null)
+                      {
+                          var regionProp = _nhType.GetProperty("Region", BindingFlags.Public | BindingFlags.Static);
+                          string curRegion = regionProp != null ? regionProp.GetValue(null) as string : null;
+                          var connectMethod = _nhType.GetMethod("ConnectToRegion", BindingFlags.Public | BindingFlags.Static);
+                          if (connectMethod != null)
+                          {
+                              if (statusText != null)
+                              {
+                                  statusText.text = "Reconnecting with Mode " + NetDebugConfig.Mode + "...";
+                              }
+                              connectMethod.Invoke(null, new object[] { curRegion });
+                          }
+                      }
+                  }
+                  catch (Exception ex)
+                  {
+                      if (statusText != null)
+                      {
+                          statusText.text = "SWITCH ERR: " + ex.GetType().Name;
+                      }
                   }
               }
 
@@ -562,16 +646,7 @@ jobs:
 
                   try
                   {
-                      if (!_searched)
-                      {
-                          _searched = true;
-                          foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
-                          {
-                              _nhType = asm.GetType("NSMB.Networking.NetworkHandler");
-                              if (_nhType != null) break;
-                          }
-                      }
-
+                      EnsureNetworkHandlerType();
                       if (_nhType == null)
                       {
                           statusText.text = $"SCR:{Screen.width}x{Screen.height} | NH:null";
@@ -592,8 +667,17 @@ jobs:
                       var inLobby = ReadProp(client, "InLobby");
                       var rooms = ReadProp(client, "RoomsCount", "CountOfRooms");
                       var players = ReadProp(client, "PlayersCount", "CountOfPlayers");
+                      var onMaster = ReadProp(client, "PlayersOnMasterCount");
+                      var inRooms = ReadProp(client, "PlayersInRoomsCount");
+                      var appIdObj = ReadProp(client, "AppId") as string;
+                      string appIdShort = !string.IsNullOrEmpty(appIdObj) && appIdObj.Length >= 6 ? appIdObj.Substring(0, 6) : appIdObj;
+                      var rh = ReadProp(client, "RegionHandler");
+                      var enabledRegions = ReadProp(rh, "EnabledRegions") as ICollection;
+                      int rgnCnt = enabledRegions != null ? enabledRegions.Count : -1;
 
-                      statusText.text = $"SCR:{Screen.width}x{Screen.height} | {state} | R:{region} | V:{appVer} | L:{inLobby} | Rm:{rooms} P:{players}";
+                      string line1 = $"R:{region} | L:{inLobby} | Rm:{rooms} | P:{players} (M:{onMaster}/R:{inRooms}) | {state}";
+                      string line2 = $"M{NetDebugConfig.Mode} V:{appVer} | ID:{appIdShort} | RgnCnt:{rgnCnt} | SCR:{Screen.width}x{Screen.height}";
+                      statusText.text = line1 + "\n" + line2;
                   }
                   catch (Exception ex)
                   {
@@ -784,6 +868,7 @@ jobs:
                   statusScaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
                   statusScaler.referenceResolution = new Vector2(1920, 1080);
                   statusScaler.matchWidthOrHeight = 1f;
+                  statusCanvasGo.AddComponent<GraphicRaycaster>();
 
                   var barGo = new GameObject("StatusBg");
                   barGo.transform.SetParent(statusCanvasGo.transform, false);
@@ -792,28 +877,61 @@ jobs:
                   barRt.anchorMax = new Vector2(1f, 1f);
                   barRt.pivot = new Vector2(0f, 1f);
                   barRt.anchoredPosition = new Vector2(0f, 0f);
-                  barRt.sizeDelta = new Vector2(0f, 44f);
+                  barRt.sizeDelta = new Vector2(0f, 76f);
                   var barImg = barGo.AddComponent<Image>();
-                  barImg.color = new Color(0f, 0f, 0f, 0.55f);
+                  barImg.color = new Color(0f, 0f, 0f, 0.65f);
                   barImg.raycastTarget = false;
 
                   var txtGo = new GameObject("StatusText");
                   txtGo.transform.SetParent(barGo.transform, false);
                   var txt = txtGo.AddComponent<Text>();
                   txt.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
-                  txt.fontSize = 26;
+                  txt.fontSize = 23;
                   txt.color = Color.yellow;
                   txt.alignment = TextAnchor.MiddleLeft;
+                  txt.horizontalOverflow = HorizontalWrapMode.Wrap;
                   txt.raycastTarget = false;
                   var txtRt = txtGo.GetComponent<RectTransform>();
                   txtRt.anchorMin = Vector2.zero;
                   txtRt.anchorMax = Vector2.one;
-                  txtRt.offsetMin = new Vector2(14f, 0f);
-                  txtRt.offsetMax = new Vector2(-14f, 0f);
+                  txtRt.offsetMin = new Vector2(16f, 2f);
+                  txtRt.offsetMax = new Vector2(-240f, -2f);
 
                   var menuStatus = systemGo.AddComponent<MenuNetStatusOverlay>();
                   menuStatus.statusRoot = statusCanvasGo;
                   menuStatus.statusText = txt;
+
+                  var btnGo = new GameObject("SwitchVersionBtn");
+                  btnGo.transform.SetParent(barGo.transform, false);
+                  var btnRt = btnGo.AddComponent<RectTransform>();
+                  btnRt.anchorMin = new Vector2(1f, 0.5f);
+                  btnRt.anchorMax = new Vector2(1f, 0.5f);
+                  btnRt.pivot = new Vector2(1f, 0.5f);
+                  btnRt.anchoredPosition = new Vector2(-14f, 0f);
+                  btnRt.sizeDelta = new Vector2(210f, 56f);
+                  var btnImg = btnGo.AddComponent<Image>();
+                  btnImg.color = new Color(0.15f, 0.45f, 0.9f, 0.95f);
+                  btnImg.raycastTarget = true;
+                  var btn = btnGo.AddComponent<Button>();
+                  btn.targetGraphic = btnImg;
+                  btn.onClick.AddListener(menuStatus.OnNextVersionClicked);
+
+                  var btnTxtGo = new GameObject("Label");
+                  btnTxtGo.transform.SetParent(btnGo.transform, false);
+                  var btnTxt = btnTxtGo.AddComponent<Text>();
+                  btnTxt.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+                  btnTxt.fontSize = 22;
+                  btnTxt.fontStyle = FontStyle.Bold;
+                  btnTxt.color = Color.white;
+                  btnTxt.alignment = TextAnchor.MiddleCenter;
+                  btnTxt.text = "NEXT VER (0)";
+                  btnTxt.raycastTarget = false;
+                  var btnTxtRt = btnTxtGo.GetComponent<RectTransform>();
+                  btnTxtRt.anchorMin = Vector2.zero;
+                  btnTxtRt.anchorMax = Vector2.one;
+                  btnTxtRt.offsetMin = Vector2.zero;
+                  btnTxtRt.offsetMax = Vector2.zero;
+                  menuStatus.buttonText = btnTxt;
 
                   var vis = systemGo.AddComponent<InGameVisibilityController>();
                   vis.overlayRoot = canvasGo;
@@ -871,7 +989,27 @@ jobs:
           EOF
 
           python3 - << 'PY'
-          import glob, re
+          import glob, os, re
+
+          nh_path = "Assets/Scripts/Networking/NetworkHandler.cs"
+          if os.path.exists(nh_path):
+              with open(nh_path, "r", encoding="utf-8", errors="ignore") as f:
+                  nh_src = f.read()
+              pattern = r'AppVersion\s*=\s*GameVersion\.Current\.ToStringIgnoreHotfix\(\)\s*\+\s*buildIdentifier\s*,'
+              replacement = (
+                  'AppVersion = global::NetDebugConfig.GetAppVersion('
+                  'GameVersion.Current.ToStringIgnoreHotfix() + buildIdentifier, '
+                  'GameVersion.Current.ToStringIgnoreHotfix(), '
+                  'Application.version, '
+                  'buildIdentifier),'
+              )
+              nh_new, count = re.subn(pattern, replacement, nh_src)
+              if count > 0:
+                  with open(nh_path, "w", encoding="utf-8") as f:
+                      f.write(nh_new)
+                  print(f"SUCCESS: Injected NetDebugConfig into NetworkHandler.cs ({count} match)")
+              else:
+                  print("WARNING: Could not find AppVersion line in NetworkHandler.cs")
 
           def disable_set_resolution_on_ios(code):
               out = []
